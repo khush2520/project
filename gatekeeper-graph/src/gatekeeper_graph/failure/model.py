@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -242,8 +243,10 @@ def propose(
     timeout: float,
     tokens: int,
     *,
-    thinking: bool | None = None,
+    thinking: bool | str | None = None,
     ssh_port: int | None = None,
+    request_log: Path | None = None,
+    remaining: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     config = load_config()
     if config.provider not in {"ollama_http", "langchain_ollama"}:
@@ -264,8 +267,8 @@ def propose(
     )
     config.model = name.removeprefix("ollama/")
     # Reserve generation tokens independently of the input and wall-clock cap.
-    output = min(config.num_predict, tokens // 3)
-    context = min(config.num_ctx, tokens - output)
+    output = min(config.num_predict, tokens // 3) if tokens else config.num_predict
+    context = min(config.num_ctx, tokens - output) if tokens else config.num_ctx
     if output < 32 or context < 128:
         raise ValueError("model token budget is too small")
     config = config.model_copy(
@@ -330,6 +333,11 @@ def propose(
         "thinking": thinking,
         "ssh_port": ssh_port,
     }
+    if request_log is not None:
+        payload["request_log"] = str(request_log)
+        payload["request_id"] = len(evidence["model_attempts"]) + 1
+    if remaining is not None:
+        timeout = min(timeout, remaining())
     process = execute(
         [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"],
         workspace,
@@ -374,8 +382,17 @@ def _worker() -> None:
     thinking = payload.get("thinking")
     if thinking is None and config.model.partition(":")[0] in {"qwen3", "bonsai-2"}:
         thinking = False
+
+    def observe(kind: str, data: dict[str, Any]) -> None:
+        with Path(payload["request_log"]).open("a", encoding="utf-8") as log:
+            log.write(json.dumps({
+                "type": kind, "id": payload["request_id"], "kind": "primary", **data,
+            }) + "\n")
+
     try:
-        raw, stats = OllamaHttpClient(config, think=thinking).generate_text(
+        raw, stats = OllamaHttpClient(
+            config, think=thinking, observe=observe if "request_log" in payload else None
+        ).generate_text(
             "You repair public application failures. Output one JSON object.",
             payload["prompt"],
             schema=Proposal,
